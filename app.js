@@ -48,8 +48,12 @@ const DB = {
   open() {
     return new Promise((res) => {
       try {
-        const r = indexedDB.open('nakhl', 1);
-        r.onupgradeneeded = () => r.result.createObjectStore('kv');
+        const r = indexedDB.open('nakhl', 2);
+        r.onupgradeneeded = () => {
+          const db = r.result;
+          if (!db.objectStoreNames.contains('kv')) db.createObjectStore('kv');
+          if (!db.objectStoreNames.contains('photos')) db.createObjectStore('photos');
+        };
         r.onsuccess = () => { this.db = r.result; res(); };
         r.onerror = () => res();
       } catch { res(); }
@@ -68,9 +72,37 @@ const DB = {
       const tx = this.db.transaction('kv', 'readwrite'); tx.objectStore('kv').put(v, k);
       tx.oncomplete = res; tx.onerror = res;
     });
+  },
+  // الصور تُحفظ كملفات (Blob) في مخزن مستقل حتى لا تثقل حفظ البيانات
+  pGet(id) {
+    return new Promise(res => {
+      if (!this.db) return res(null);
+      const q = this.db.transaction('photos').objectStore('photos').get(id);
+      q.onsuccess = () => res(q.result ?? null); q.onerror = () => res(null);
+    });
+  },
+  pSet(id, v) {
+    return new Promise((res, rej) => {
+      if (!this.db) return rej(new Error('no-db'));
+      const tx = this.db.transaction('photos', 'readwrite'); tx.objectStore('photos').put(v, id);
+      tx.oncomplete = () => res(); tx.onerror = () => rej(tx.error); tx.onabort = () => rej(tx.error);
+    });
+  },
+  pDel(ids) {
+    return new Promise(res => {
+      if (!this.db || !ids.length) return res();
+      const tx = this.db.transaction('photos', 'readwrite'), st = tx.objectStore('photos');
+      ids.forEach(id => st.delete(id)); tx.oncomplete = res; tx.onerror = res;
+    });
+  },
+  pClear() {
+    return new Promise(res => {
+      if (!this.db) return res();
+      const tx = this.db.transaction('photos', 'readwrite'); tx.objectStore('photos').clear(); tx.oncomplete = res; tx.onerror = res;
+    });
   }
 };
-const blankState = () => ({ v: 1, children: [], measurements: [], quran: {}, quranLog: [], vaccines: {}, flu: {}, milestones: {}, activities: [], notes: [], pregnancy: {}, lastBackup: null, created: todayISO() });
+const blankState = () => ({ v: 1, children: [], measurements: [], quran: {}, quranLog: [], vaccines: {}, flu: {}, milestones: {}, activities: [], notes: [], pregnancy: {}, photos: [], lastBackup: null, created: todayISO() });
 let S = blankState();
 let saveT;
 function save() { clearTimeout(saveT); saveT = setTimeout(() => DB.set('state', S), 150); }
@@ -223,7 +255,7 @@ function render() {
   const app = $('#app');
   if (!S.children.length && route.name !== 'edit') { setBar('نخل', null); app.innerHTML = viewWelcome(); return; }
   if (route.name === 'child') { const c = child(route.id); setBar(c.name, '#/'); app.innerHTML = isBorn(c) ? viewChild(c, route.tab) : viewPregnancy(c); afterChild(c); return; }
-  if (route.name === 'settings') { setBar('الإعدادات', '#/'); app.innerHTML = viewSettings(); return; }
+  if (route.name === 'settings') { setBar('الإعدادات', '#/'); app.innerHTML = viewSettings(); storageInfo(); return; }
   if (route.name === 'edit') { const c = child(route.id); setBar(c ? 'تعديل' : 'إضافة طفل', S.children.length ? '#/settings' : '#/'); app.innerHTML = viewEdit(c); return; }
   setBar('نخل', null); app.innerHTML = viewHome();
 }
@@ -267,15 +299,16 @@ function viewHome() {
 }
 
 // ── صفحة الطفل
-const TABS = [['summary', 'ملخص'], ['quran', 'القرآن'], ['growth', 'النمو'], ['vax', 'التطعيمات'], ['dev', 'التطور'], ['tips', 'رؤى المرحلة']];
+const TABS = [['summary', 'ملخص'], ['photos', 'الصور'], ['quran', 'القرآن'], ['growth', 'النمو'], ['vax', 'التطعيمات'], ['dev', 'التطور'], ['tips', 'رؤى المرحلة']];
 function viewChild(c, tab) {
   const tabs = `<nav class="tabs" role="tablist">${TABS.map(([k, l]) => `<button class="tab" role="tab" aria-selected="${k === tab}" data-act="go" data-to="#/child/${c.id}/${k}">${l}</button>`).join('')}</nav>`;
-  const body = { summary: tabSummary, quran: tabQuran, growth: tabGrowth, vax: tabVax, dev: tabDev, tips: tabTips }[tab] || tabSummary;
+  const body = { summary: tabSummary, photos: tabPhotos, quran: tabQuran, growth: tabGrowth, vax: tabVax, dev: tabDev, tips: tabTips }[tab] || tabSummary;
   return `<div class="row" style="margin-bottom:12px">${avatar(c, true)}<div class="grow"><div class="child-name" style="font-size:22px">${esc(c.name)}</div>
     <div class="muted small">${esc(ageText(c.birthDate))} · ${esc(fmtDate(c.birthDate))}</div><div class="muted small">${esc(fmtHijri(c.birthDate))}</div></div></div>${tabs}${body(c)}`;
 }
 function afterChild() {
   const tab = $('.tab[aria-selected="true"]'); if (tab) tab.scrollIntoView({ inline: 'center', block: 'nearest' });
+  loadThumbs();
 }
 
 function tabSummary(c) {
@@ -283,7 +316,10 @@ function tabSummary(c) {
   const qs = quranStats(c.id), dr = dueReviews(c.id), nv = nextVax(c);
   const mo = last ? ageMonthsF(c.birthDate, last.date) : 0;
   const zh = last?.h ? zScore('hfa', c.sex, mo, last.h) : null, zw = last?.w ? zScore('wfa', c.sex, mo, last.w) : null;
-  return `<div class="card"><div class="row between"><h3>القرآن</h3><button class="btn ghost" data-act="go" data-to="#/child/${c.id}/quran">فتح</button></div>
+  const recent = photosOf(c.id).slice(0, 4);
+  return `<div class="card"><div class="row between"><h3>الصور</h3><button class="btn ghost" data-act="go" data-to="#/child/${c.id}/photos">${recent.length ? 'الألبوم' : 'إضافة'}</button></div>
+    ${recent.length ? `<div class="photo-grid four" style="margin-top:8px">${recent.map(p => thumbBtn(p)).join('')}</div>` : '<p class="muted small">ألبوم سنوي لصور ' + esc(c.name) + ' يُرتَّب حسب العمر.</p>'}</div>
+  <div class="card"><div class="row between"><h3>القرآن</h3><button class="btn ghost" data-act="go" data-to="#/child/${c.id}/quran">فتح</button></div>
     <div class="row" style="gap:8px;margin-top:8px"><div class="stat"><b>${qs.surahs}</b><span>سورة محفوظة</span></div><div class="stat"><b>${qs.juzPct}%</b><span>من جزء عمّ</span></div><div class="stat"><b>${dr.length}</b><span>مراجعة اليوم</span></div></div></div>
   <div class="card"><div class="row between"><h3>النمو</h3><button class="btn ghost" data-act="add-meas" data-id="${c.id}">قياس جديد</button></div>
     ${last ? `<div class="kv"><span>آخر قياس</span><span>${esc(fmtDate(last.date))}</span></div>
@@ -520,10 +556,18 @@ function sheetBorn(id) {
 }
 
 // ── الإعدادات
+async function storageInfo() {
+  try {
+    const e = await navigator.storage?.estimate?.(); if (!e) return;
+    const mb = x => num(x / 1048576, x > 1048576 * 100 ? 0 : 1);
+    const el = $('#storage-info'); if (el) el.textContent = `الصور: ${S.photos.length} · المساحة المستخدمة ${mb(e.usage)} ميجا`;
+  } catch {}
+}
 function viewSettings() {
   return `<h2>الأطفال</h2><div class="card"><ul class="list">${S.children.map(c => `<li>${avatar(c)}<div class="grow"><b>${esc(c.name)}</b><div class="small muted">${isBorn(c) ? esc(fmtDate(c.birthDate)) : 'متوقع ' + esc(fmtDate(c.expectedDate))}</div></div><button class="btn ghost" data-act="go" data-to="#/edit/${c.id}">تعديل</button></li>`).join('')}</ul>
     <button class="btn secondary block" data-act="go" data-to="#/edit/new" style="margin-top:8px">+ إضافة طفل</button></div>
   <h2>النسخ الاحتياطي</h2><div class="card stack"><p class="small muted">البيانات محفوظة على هذا الجوال فقط. احفظي نسخة في iCloud Drive أو أرسليها لنفسك حتى لا تضيع إذا تغيّر الجوال.${S.lastBackup ? ' آخر نسخة: ' + esc(fmtDate(S.lastBackup)) : ''}</p>
+    <p class="small muted" id="storage-info"></p>
     <button class="btn block" data-act="export">حفظ نسخة احتياطية</button>
     <label class="btn secondary block" for="import-file">استرجاع من نسخة</label><input type="file" id="import-file" accept="application/json,.json" hidden data-change="import"></div>
   <h2>عن التطبيق</h2><div class="card small"><p><b>نخل</b> — من الحروف الأولى لأسماء نورة وخليفة ولولوة.</p>
@@ -542,6 +586,138 @@ function viewEdit(c) {
    <button class="btn block" data-act="save-child" data-id="${isNew ? 'new' : c.id}">حفظ</button>
    ${isNew ? '' : `<button class="btn danger block" data-act="del-child" data-id="${c.id}" style="margin-top:10px">حذف ${esc(c.name)} وكل بياناته</button>`}</div>`;
 }
+
+
+// ── الصور (ألبوم سنوي حسب العمر)
+const ORD_UNUSED = ['الأولى', 'الثانية', 'الثالثة', 'الرابعة', 'الخامسة', 'السادسة', 'السابعة', 'الثامنة', 'التاسعة', 'العاشرة', 'الحادية عشرة', 'الثانية عشرة', 'الثالثة عشرة', 'الرابعة عشرة', 'الخامسة عشرة', 'السادسة عشرة', 'السابعة عشرة', 'الثامنة عشرة', 'التاسعة عشرة', 'العشرون'];
+const photosOf = id => S.photos.filter(p => p.childId === id).sort((a, b) => a.date === b.date ? (b.added || 0) - (a.added || 0) : a.date < b.date ? 1 : -1);
+function ageYearOf(c, date) { return date < c.birthDate ? -1 : Math.floor(fullMonths(c.birthDate, date) / 12); }
+function yearLabel(y) { return y < 0 ? 'قبل الولادة' : y === 0 ? 'السنة الأولى (أقل من سنة)' : `عمر ${yearsWord(y)}`; }
+function yearShort(y) { return y < 0 ? 'قبل الولادة' : y === 0 ? 'أقل من سنة' : yearsWord(y); }
+function yearRange(c, y) {
+  if (y < 0) return '';
+  const a = addMonths(c.birthDate, y * 12), b = addDays(addMonths(c.birthDate, (y + 1) * 12), -1);
+  return `${fmtShort(a)} ${parseISO(a).getFullYear()} – ${fmtShort(b)} ${parseISO(b).getFullYear()}`;
+}
+const URLS = {};
+async function blobURL(id, kind) {
+  const k = id + ':' + kind; if (URLS[k]) return URLS[k];
+  const rec = await DB.pGet(id); const b = rec?.[kind] || rec?.full; if (!b) return null;
+  return (URLS[k] = URL.createObjectURL(b));
+}
+function dropURLs(id) { ['thumb', 'full'].forEach(k => { if (URLS[id + ':' + k]) { URL.revokeObjectURL(URLS[id + ':' + k]); delete URLS[id + ':' + k]; } }); }
+function thumbBtn(p, big) {
+  const u = URLS[p.id + ':thumb'];
+  return `<button class="ph${big ? ' big' : ''}" data-act="ph-open" data-pid="${p.id}" aria-label="صورة ${esc(fmtDate(p.date))}">${u ? `<img src="${u}" alt="">` : `<img data-thumb="${p.id}" alt="">`}${p.cover ? '<span class="star" aria-hidden="true">★</span>' : ''}</button>`;
+}
+async function loadThumbs() {
+  for (const img of document.querySelectorAll('img[data-thumb]')) {
+    const u = await blobURL(img.dataset.thumb, 'thumb'); if (u) { img.src = u; img.removeAttribute('data-thumb'); }
+  }
+}
+function tabPhotos(c) {
+  const ps = photosOf(c.id), groups = new Map();
+  ps.forEach(p => { const y = ageYearOf(c, p.date); if (!groups.has(y)) groups.set(y, []); groups.get(y).push(p); });
+  const years = [...groups.keys()].sort((a, b) => b - a);
+  const coverOf = y => groups.get(y).find(p => p.cover) || groups.get(y)[0];
+  const cur = ageYearOf(c, todayISO()), hasCur = groups.has(cur) && groups.get(cur).some(p => p.cover);
+  const bday = addMonths(c.birthDate, (cur + 1) * 12), toBday = daysBetween(todayISO(), bday);
+  const timeline = years.length > 1 || (years.length && years[0] >= 0) ? `<div class="card"><h3>صورة كل سنة</h3><p class="small muted">اختاري من كل سنة صورة واحدة ★ لتري كيف ${he(c, 'كبر', 'كبرت')} عبر السنين.</p>
+    <div class="timeline">${years.slice().reverse().map(y => { const p = coverOf(y); return `<div class="tl-item">${thumbBtn(p, true)}<div class="small" style="font-weight:700">${yearShort(y)}</div></div>`; }).join('')}</div></div>` : '';
+  return `<label class="btn block" for="ph-input" style="margin-bottom:12px">+ إضافة صور</label>
+  <input type="file" id="ph-input" accept="image/*" multiple hidden data-change="ph-add" data-id="${c.id}">
+  ${toBday >= 0 && toBday <= 14 ? `<div class="note" style="margin-bottom:12px">عيد ميلاد ${esc(c.name)} بعد ${toBday === 0 ? 'اليوم 🎂' : toBday + ' يوم'}، فرصة لصورة السنة.</div>` : !hasCur && ps.length ? `<div class="note" style="margin-bottom:12px">لم تُختر صورة ★ لـ${esc(yearLabel(cur))} بعد.</div>` : ''}
+  ${ps.length ? timeline + years.map(y => `<h2 style="display:flex;justify-content:space-between;align-items:baseline;gap:8px"><span>${esc(yearLabel(y))}</span><span class="small muted" style="font-weight:400">${groups.get(y).length} صورة</span></h2>
+    ${y >= 0 ? `<p class="small muted" style="margin:-6px 4px 8px">${esc(yearRange(c, y))}</p>` : ''}
+    <div class="photo-grid">${groups.get(y).map(p => thumbBtn(p)).join('')}</div>`).join('')
+    : `<div class="card empty"><p>لا توجد صور بعد.</p><p class="small">أضيفي صوراً من ألبوم الجوال، وتترتب تلقائياً حسب عمر ${esc(c.name)} وقت التصوير.</p></div>`}
+  <p class="small muted" style="margin-top:14px">الصور محفوظة على هذا الجوال فقط. احفظي نسخة احتياطية مع الصور من الإعدادات.</p>`;
+}
+
+// قراءة تاريخ التصوير من بيانات EXIF في ملفات JPEG
+async function exifDate(file) {
+  try {
+    const buf = await file.slice(0, 256 * 1024).arrayBuffer(), v = new DataView(buf);
+    if (v.getUint16(0) !== 0xFFD8) return null;
+    let o = 2;
+    while (o + 4 < v.byteLength) {
+      const m = v.getUint16(o), len = v.getUint16(o + 2);
+      if (m === 0xFFE1 && v.getUint32(o + 4) === 0x45786966) {
+        const t = o + 10, le = v.getUint16(t) === 0x4949;
+        const u16 = x => v.getUint16(x, le), u32 = x => v.getUint32(x, le);
+        const tag = (ifd, want) => { const n = u16(ifd); for (let i = 0; i < n; i++) { const e = ifd + 2 + i * 12; if (u16(e) === want) return e; } return null; };
+        const ifd0 = t + u32(t + 4), ex = tag(ifd0, 0x8769); if (!ex) return null;
+        const exIfd = t + u32(ex + 8), d = tag(exIfd, 0x9003) || tag(exIfd, 0x9004); if (!d) return null;
+        const at = t + u32(d + 8); let str = '';
+        for (let i = 0; i < 10; i++) str += String.fromCharCode(v.getUint8(at + i));
+        const mm = str.match(/^(\d{4}):(\d{2}):(\d{2})$/); return mm && mm[1] > '1990' ? `${mm[1]}-${mm[2]}-${mm[3]}` : null;
+      }
+      if ((m & 0xFF00) !== 0xFF00) break;
+      o += 2 + len;
+    }
+  } catch {}
+  return null;
+}
+function canvasBlob(img, maxW, maxH, crop) {
+  return new Promise(res => {
+    const cv = document.createElement('canvas'); let w, h, sx = 0, sy = 0, sw = img.width, sh = img.height;
+    if (crop) { const s = Math.min(img.width, img.height); sx = (img.width - s) / 2; sy = (img.height - s) / 2; sw = sh = s; w = h = maxW; }
+    else { const k = Math.min(1, maxW / Math.max(img.width, img.height)); w = Math.round(img.width * k); h = Math.round(img.height * k); }
+    cv.width = w; cv.height = h; cv.getContext('2d').drawImage(img, sx, sy, sw, sh, 0, 0, w, h);
+    cv.toBlob(b => res(b), 'image/jpeg', crop ? 0.78 : 0.85);
+  });
+}
+function loadImg(file) {
+  return new Promise((res, rej) => { const img = new Image(), u = URL.createObjectURL(file); img.onload = () => { URL.revokeObjectURL(u); res(img); }; img.onerror = () => { URL.revokeObjectURL(u); rej(); }; img.src = u; });
+}
+async function addPhotos(childId, files) {
+  if (!DB.db) { alert('حفظ الصور غير متاح في هذا المتصفح. افتحي التطبيق من أيقونته على الشاشة الرئيسية.'); return; }
+  const c = child(childId); let ok = 0, fail = 0;
+  for (const [i, f] of [...files].entries()) {
+    toast(`جارٍ حفظ الصور ${i + 1} من ${files.length}…`);
+    try {
+      const img = await loadImg(f);
+      const full = await canvasBlob(img, 1800), thumb = await canvasBlob(img, 360, 360, true);
+      const date = (await exifDate(f)) || todayISO();
+      const id = uid();
+      await DB.pSet(id, { full, thumb });
+      S.photos.push({ id, childId, date: date > todayISO() ? todayISO() : date, caption: '', added: Date.now(), w: img.width, h: img.height });
+      ok++;
+    } catch (e) { fail++; if (e?.name === 'QuotaExceededError') { alert('مساحة التخزين ممتلئة. احذفي بعض الصور أو احفظي نسخة احتياطية.'); break; } }
+  }
+  save(); render();
+  toast(fail ? `تمت إضافة ${ok}، وتعذّرت ${fail}` : ok === 1 ? 'تمت إضافة الصورة' : `تمت إضافة ${ok} صور`);
+  if (ok && c && files.length === ok) setTimeout(() => toast('عدّلي التاريخ من الصورة إذا لم يكن صحيحاً'), 2400);
+}
+
+// عارض الصور
+let VIEW = null;
+async function openViewer(pid) {
+  const p = S.photos.find(x => x.id === pid); if (!p) return;
+  const list = photosOf(p.childId); VIEW = { list: list.map(x => x.id), i: list.findIndex(x => x.id === pid) };
+  $('#viewer').hidden = false; document.body.style.overflow = 'hidden'; await showViewer();
+}
+async function showViewer() {
+  const p = S.photos.find(x => x.id === VIEW.list[VIEW.i]), c = child(p.childId);
+  const u = await blobURL(p.id, 'full');
+  $('#viewer').innerHTML = `<div class="v-top"><button class="v-btn" data-act="v-close" aria-label="إغلاق">✕</button><span class="small" dir="ltr">${VIEW.i + 1} / ${VIEW.list.length}</span><span style="width:44px"></span></div>
+    <div class="v-stage" id="v-stage"><img src="${u || ''}" alt="${esc(p.caption || 'صورة')}"></div>
+    <div class="v-bottom"><div style="font-weight:700">${esc(c ? (p.date < c.birthDate ? 'قبل الولادة' : 'عمر ' + ageText(c.birthDate, p.date)) : '')}</div>
+      <div class="small" style="opacity:.8">${esc(fmtDate(p.date))}</div>${p.caption ? `<div style="margin-top:4px">${esc(p.caption)}</div>` : ''}
+      <div class="v-actions">
+        <button class="v-btn wide" data-act="v-cover">${p.cover ? '★ صورة السنة' : '☆ صورة السنة'}</button>
+        <button class="v-btn wide" data-act="v-edit">تعديل</button>
+        <button class="v-btn wide" data-act="v-share">مشاركة</button>
+        <button class="v-btn wide" data-act="v-more" aria-label="المزيد">•••</button>
+      </div></div>`;
+  const st = $('#v-stage'); let x0 = null;
+  st.addEventListener('touchstart', e => { x0 = e.touches[0].clientX; }, { passive: true });
+  st.addEventListener('touchend', e => { if (x0 == null) return; const dx = e.changedTouches[0].clientX - x0; x0 = null; if (Math.abs(dx) > 50) stepViewer(dx > 0 ? 1 : -1); });
+  st.addEventListener('click', e => { const r = st.getBoundingClientRect(), x = e.clientX - r.left; if (x < r.width * 0.3) stepViewer(1); else if (x > r.width * 0.7) stepViewer(-1); });
+}
+function stepViewer(d) { const n = VIEW.i + d; if (n < 0 || n >= VIEW.list.length) return; VIEW.i = n; showViewer(); }
+function closeViewer() { $('#viewer').hidden = true; $('#viewer').innerHTML = ''; document.body.style.overflow = ''; VIEW = null; render(); }
+const curPhoto = () => S.photos.find(x => x.id === VIEW?.list[VIEW.i]);
 
 // ───────── النوافذ السفلية ─────────
 function openSheet(html) { $('#sheet').innerHTML = `<div class="grab"></div>${html}`; $('#sheet-wrap').hidden = false; }
@@ -575,10 +751,26 @@ async function openICS(events, name) {
 }
 
 // ───────── النسخ الاحتياطي ─────────
-async function exportData() {
-  S.lastBackup = todayISO(); save();
-  const text = JSON.stringify({ app: 'nakhl', ...S }, null, 1);
-  const name = `nakhl-backup-${todayISO()}.json`;
+function blobToDataURL(b) { return new Promise(res => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = () => res(null); r.readAsDataURL(b); }); }
+async function dataURLToBlob(u) { return (await fetch(u)).blob(); }
+function sheetExport() {
+  if (!S.photos.length) return exportData(false);
+  openSheet(`<h3 style="font-size:20px">نسخة احتياطية</h3><p class="small muted">عدد الصور ${S.photos.length}. النسخة مع الصور ملفها أكبر، لكنها تحفظ كل شيء.</p>
+    <div class="stack" style="margin-top:10px"><button class="btn block" data-act="export-go" data-ph="1">نسخة كاملة مع الصور</button>
+    <button class="btn secondary block" data-act="export-go" data-ph="0">البيانات فقط بدون الصور</button></div>`);
+}
+async function exportData(withPhotos) {
+  closeSheet(); S.lastBackup = todayISO(); save();
+  const out = { app: 'nakhl', ...S };
+  if (withPhotos) {
+    out.photoFiles = {};
+    for (const [i, p] of S.photos.entries()) {
+      toast(`تجهيز الصور ${i + 1} من ${S.photos.length}…`);
+      const rec = await DB.pGet(p.id); if (rec?.full) out.photoFiles[p.id] = await blobToDataURL(rec.full);
+    }
+  }
+  const text = JSON.stringify(out);
+  const name = `nakhl-backup-${todayISO()}${withPhotos ? '-photos' : ''}.json`;
   const file = new File([text], name, { type: 'application/json' });
   if (navigator.canShare?.({ files: [file] })) {
     try { await navigator.share({ files: [file], title: 'نسخة نخل' }); toast('تم حفظ النسخة'); render(); return; } catch (e) { if (e.name === 'AbortError') return; }
@@ -593,10 +785,28 @@ function importData(file) {
       const d = JSON.parse(r.result);
       if (d.app !== 'nakhl' || !Array.isArray(d.children)) throw 0;
       if (S.children.length && !confirm('سيتم استبدال البيانات الحالية بالنسخة المختارة. متابعة؟')) return;
-      delete d.app; S = Object.assign(blankState(), d); save(); toast('تم الاسترجاع'); go('#/'); render();
+      const files = d.photoFiles || {}; delete d.app; delete d.photoFiles;
+      const old = S.photos.map(p => p.id);
+      S = Object.assign(blankState(), d);
+      restorePhotos(files, old).then(() => { save(); toast('تم الاسترجاع'); go('#/'); render(); });
     } catch { alert('الملف غير صالح'); }
   };
   r.readAsText(file);
+}
+async function restorePhotos(files, oldIds) {
+  await DB.pDel(oldIds.filter(id => !S.photos.some(p => p.id === id)));
+  const ids = Object.keys(files);
+  for (const [i, id] of ids.entries()) {
+    toast(`استرجاع الصور ${i + 1} من ${ids.length}…`);
+    try {
+      const full = await dataURLToBlob(files[id]), img = await loadImg(full);
+      await DB.pSet(id, { full, thumb: await canvasBlob(img, 360, 360, true) }); dropURLs(id);
+    } catch {}
+  }
+  // صور بلا ملف (نسخة بدون صور) تبقى إن كانت موجودة على الجوال، وإلا تُحذف من القائمة
+  const keep = [];
+  for (const p of S.photos) if (files[p.id] || await DB.pGet(p.id)) keep.push(p);
+  S.photos = keep;
 }
 function resizePhoto(file) {
   return new Promise(res => {
@@ -615,7 +825,52 @@ function resizePhoto(file) {
 const val = id => $('#' + id)?.value?.trim();
 const ACT = {
   go: d => go(d.to),
-  export: () => exportData(),
+  export: () => sheetExport(),
+  'export-go': d => exportData(d.ph === '1'),
+  'ph-open': d => openViewer(d.pid),
+  'v-close': () => closeViewer(),
+  'v-cover': () => {
+    const p = curPhoto(), c = child(p.childId), y = ageYearOf(c, p.date), was = p.cover;
+    S.photos.filter(x => x.childId === p.childId && ageYearOf(c, x.date) === y).forEach(x => delete x.cover);
+    if (!was) p.cover = true; save(); toast(was ? 'أُلغيت صورة السنة' : `★ صورة ${yearShort(y)}`); showViewer();
+  },
+  'v-share': async () => {
+    const p = curPhoto(), rec = await DB.pGet(p.id); if (!rec?.full) return;
+    const f = new File([rec.full], `${child(p.childId)?.name || 'photo'}-${p.date}.jpg`, { type: 'image/jpeg' });
+    if (navigator.canShare?.({ files: [f] })) { try { await navigator.share({ files: [f] }); } catch {} }
+    else { const a = document.createElement('a'); a.href = URL.createObjectURL(f); a.download = f.name; a.click(); }
+  },
+  'v-edit': () => {
+    const p = curPhoto();
+    openSheet(`<h3 style="font-size:20px">تعديل الصورة</h3>
+      <div class="field"><label for="pe-date">تاريخ التصوير</label><input id="pe-date" type="date" value="${p.date}" max="${todayISO()}"></div>
+      <div class="field"><label for="pe-cap">وصف (اختياري)</label><input id="pe-cap" type="text" value="${esc(p.caption || '')}" placeholder="مثل: أول يوم في المدرسة"></div>
+      <button class="btn block" data-act="v-edit-save">حفظ</button>`);
+  },
+  'v-edit-save': () => {
+    const p = curPhoto(), d = val('pe-date');
+    if (d && d !== p.date) { p.date = d; delete p.cover; }
+    p.caption = val('pe-cap') || ''; save(); closeSheet();
+    const list = photosOf(p.childId); VIEW.list = list.map(x => x.id); VIEW.i = VIEW.list.indexOf(p.id); showViewer();
+  },
+  'v-more': () => {
+    openSheet(`<div class="stack"><button class="btn secondary block" data-act="v-avatar">تعيينها صورة الملف</button>
+      <button class="btn danger block" data-act="v-del">حذف الصورة</button></div>`);
+  },
+  'v-avatar': async () => {
+    const p = curPhoto(), rec = await DB.pGet(p.id); if (!rec?.thumb) return;
+    const img = await loadImg(rec.thumb), cv = document.createElement('canvas'); cv.width = cv.height = 300;
+    cv.getContext('2d').drawImage(img, 0, 0, 300, 300); child(p.childId).photo = cv.toDataURL('image/jpeg', 0.85);
+    save(); closeSheet(); toast('تم تعيين صورة الملف');
+  },
+  'v-del': async () => {
+    if (!confirm('حذف هذه الصورة من التطبيق؟ (لن تُحذف من ألبوم الجوال)')) return;
+    const p = curPhoto(); closeSheet();
+    await DB.pDel([p.id]); dropURLs(p.id); S.photos = S.photos.filter(x => x.id !== p.id); save();
+    VIEW.list.splice(VIEW.i, 1);
+    if (!VIEW.list.length) return closeViewer();
+    VIEW.i = Math.min(VIEW.i, VIEW.list.length - 1); showViewer(); toast('تم الحذف');
+  },
   ind: d => { growthInd = d.ind; render(); },
   seg: (d, el) => {
     el.parentElement.querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', b === el));
@@ -696,9 +951,10 @@ const ACT = {
     S.children = S.children.filter(x => x.id !== d.id);
     ['measurements', 'quranLog', 'activities', 'notes'].forEach(k => S[k] = S[k].filter(x => x.childId !== d.id));
     ['quran', 'vaccines', 'flu', 'milestones', 'pregnancy'].forEach(k => delete S[k][d.id]);
+    const gone = S.photos.filter(p => p.childId === d.id).map(p => p.id); S.photos = S.photos.filter(p => p.childId !== d.id); DB.pDel(gone);
     save(); go('#/settings');
   },
-  reset: () => { if (!confirm('سيتم مسح كل البيانات من هذا الجوال. هل حفظتِ نسخة احتياطية؟')) return; if (!confirm('تأكيد نهائي: مسح كل شيء؟')) return; S = blankState(); save(); go('#/'); render(); }
+  reset: () => { if (!confirm('سيتم مسح كل البيانات من هذا الجوال. هل حفظتِ نسخة احتياطية؟')) return; if (!confirm('تأكيد نهائي: مسح كل شيء؟')) return; S = blankState(); DB.pClear(); save(); go('#/'); render(); }
 };
 document.addEventListener('click', e => {
   const el = e.target.closest('[data-act]'); if (!el) return;
@@ -708,10 +964,12 @@ document.addEventListener('change', async e => {
   const el = e.target.closest('[data-change]'); if (!el) return;
   const k = el.dataset.change;
   if (k === 'import' && el.files[0]) importData(el.files[0]);
+  if (k === 'ph-add' && el.files.length) { const fs = [...el.files]; el.value = ''; addPhotos(el.dataset.id, fs); }
   if (k === 'ms') { const m = (S.milestones[el.dataset.id] ||= {}); if (el.checked) m[el.dataset.k] = todayISO(); else delete m[el.dataset.k]; save(); render(); }
   if (k === 'photo' && el.files[0]) { const data = await resizePhoto(el.files[0]); if (data) { $('#e-photo-data').value = data; const av = el.parentElement.querySelector('.avatar'); av.innerHTML = `<img src="${data}" alt="">`; } }
 });
 $('#settings').addEventListener('click', () => go('#/settings'));
+document.addEventListener('keydown', e => { if (!VIEW) return; if (e.key === 'Escape') closeViewer(); if (e.key === 'ArrowLeft') stepViewer(1); if (e.key === 'ArrowRight') stepViewer(-1); });
 
 // ───────── التشغيل ─────────
 (async function start() {
